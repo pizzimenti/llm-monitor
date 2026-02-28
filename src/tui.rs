@@ -10,7 +10,7 @@ use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Sparkline, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead};
@@ -1073,18 +1073,73 @@ fn run_probe_command(opts: &TuiOptions, state: &mut AppState) {
 }
 
 fn run_monitor_command(opts: &TuiOptions, args: &[&str]) -> io::Result<CommandResult> {
-    let exe = std::env::current_exe()?;
-    let output = Command::new(exe)
-        .args(args)
-        .env("PROJECT_ROOT", &opts.project_root)
-        .env("LOG_ROOT", &opts.log_root)
-        .env("STATE_ROOT", &opts.state_root)
-        .output()?;
-    Ok(CommandResult {
-        success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-    })
+    let mut last_not_found: Option<io::Error> = None;
+    for exe in monitor_command_candidates(opts) {
+        let output = Command::new(&exe)
+            .args(args)
+            .env("PROJECT_ROOT", &opts.project_root)
+            .env("LOG_ROOT", &opts.log_root)
+            .env("STATE_ROOT", &opts.state_root)
+            .output();
+        match output {
+            Ok(output) => {
+                return Ok(CommandResult {
+                    success: output.status.success(),
+                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                last_not_found = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_not_found.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "failed to locate llm-monitor executable for subprocess command",
+        )
+    }))
+}
+
+fn monitor_command_candidates(opts: &TuiOptions) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        push_unique_path(&mut out, &mut seen, exe.clone());
+        if let Some(stripped) = strip_deleted_suffix(&exe) {
+            push_unique_path(&mut out, &mut seen, stripped);
+        }
+    }
+
+    push_unique_path(
+        &mut out,
+        &mut seen,
+        opts.project_root.join("target/debug/llm-monitor"),
+    );
+    push_unique_path(
+        &mut out,
+        &mut seen,
+        opts.project_root.join("target/release/llm-monitor"),
+    );
+    push_unique_path(&mut out, &mut seen, PathBuf::from("llm-monitor"));
+    out
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, path: PathBuf) {
+    let key = path.to_string_lossy().to_string();
+    if seen.insert(key) {
+        out.push(path);
+    }
+}
+
+fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let trimmed = file_name.strip_suffix(" (deleted)")?;
+    Some(path.with_file_name(trimmed))
 }
 
 fn query_status(opts: &TuiOptions) -> io::Result<StatusInfo> {
@@ -1714,7 +1769,7 @@ fn tail_lines(path: &Path, max_lines: usize) -> io::Result<Vec<String>> {
 mod tests {
     use super::{
         json_extract_string, json_extract_u32, parse_latest_metrics, parse_metric_history,
-        parse_model_attributes_from_lines, parse_status_output,
+        parse_model_attributes_from_lines, parse_status_output, strip_deleted_suffix,
     };
 
     #[test]
@@ -1792,5 +1847,12 @@ timestamp,cpu_util_pct,mem_available_mb,swap_used_mb,psi_some_avg10,psi_full_avg
             Some("2026-02/2026-02-27.")
         );
         assert_eq!(json_extract_u32(raw, "index"), Some(1));
+    }
+
+    #[test]
+    fn strip_deleted_suffix_restores_executable_name() {
+        let p = std::path::Path::new("/tmp/llm-monitor (deleted)");
+        let stripped = strip_deleted_suffix(p).expect("expected stripped path");
+        assert_eq!(stripped, std::path::PathBuf::from("/tmp/llm-monitor"));
     }
 }
