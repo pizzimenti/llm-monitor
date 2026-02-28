@@ -51,7 +51,15 @@ cargo build
   [--top-n 10]
 ```
 
-Press `q`, `Esc`, or `Ctrl+C` to exit interactive mode.
+Views and controls:
+- `h`: home dashboard
+- `l`: sessions browser (up/down + enter to select)
+- `n`: start-capture form (up/down + left/right to edit; `enter` to start)
+- `s`: start capture
+- `x`: stop capture
+- `p`: probe with current start-form mode/requirements
+- `r`: refresh
+- `q`/`Esc`/`Ctrl+C`: quit
 
 For scripting/tests:
 

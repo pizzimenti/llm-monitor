@@ -931,21 +931,11 @@ fn correlate_command(opts: CorrelateCliOptions) -> AppResult<()> {
 
 fn tui_command(cfg: &AppConfig, opts: TuiCliOptions) -> AppResult<()> {
     cfg.ensure_dirs()?;
-    let session_dir = if let Some(path) = opts.session_dir {
-        path
-    } else {
-        let sessf = session_file_path(cfg);
-        let Some(path) = read_trimmed(&sessf)? else {
-            return Err(
-                "no session selected; pass --session-dir or run start/status to set current_session"
-                    .into(),
-            );
-        };
-        PathBuf::from(path)
-    };
-
     run_tui(&TuiOptions {
-        session_dir,
+        project_root: cfg.project_root.clone(),
+        log_root: cfg.log_root.clone(),
+        state_root: cfg.state_root.clone(),
+        initial_session_dir: opts.session_dir,
         lm_log: opts.lm_log,
         refresh_ms: opts.refresh_ms,
         top_n: opts.top_n,
