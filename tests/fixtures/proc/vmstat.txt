@@ -1,0 +1,11 @@
+nr_free_pages 12345
+nr_zone_inactive_anon 6789
+pswpin 42
+pswpout 84
+pgscan_kswapd 500
+pgscan_direct 50
+pgsteal_kswapd 450
+pgsteal_direct 40
+allocstall_normal 7
+allocstall_movable 9
+oom_kill 1
