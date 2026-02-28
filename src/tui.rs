@@ -6,15 +6,17 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Sparkline, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const INTERVAL_CHOICES: &[f64] = &[0.5, 1.0, 2.0, 5.0];
 const TOP_EVERY_CHOICES: &[u64] = &[1, 2, 5, 15, 30];
@@ -52,6 +54,36 @@ struct MetricsSnapshot {
     lmstudio_rss_mb: String,
     llm_related_rss_mb: String,
     oom_kill: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MetricsHistory {
+    cpu_util_pct: Vec<u64>,
+    mem_used_mb: Vec<u64>,
+    gpu_busy_pct: Vec<u64>,
+    lmstudio_rss_mb: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModelAttributes {
+    loaded_at: String,
+    model_name: String,
+    model_path: String,
+    architecture: String,
+    quantization: String,
+    file_size: String,
+    params: String,
+    runtime_ctx: String,
+    train_ctx: String,
+    parallel: String,
+    slots: String,
+    gpu_device: String,
+    gpu_offload: String,
+    kv_cache_gpu: String,
+    flash_attn: String,
+    kv_unified: String,
+    prompt_cache_limit: String,
+    warning: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +157,11 @@ impl StartFormState {
 struct SnapshotData {
     metrics: Option<MetricsSnapshot>,
     metrics_error: Option<String>,
+    history: Option<MetricsHistory>,
+    history_error: Option<String>,
+    model: Option<ModelAttributes>,
+    model_error: Option<String>,
+    log_source: Option<PathBuf>,
     top_processes: Vec<String>,
     lm_lines: Vec<String>,
 }
@@ -332,23 +369,35 @@ fn build_snapshot(
             Ok(m) => data.metrics = Some(m),
             Err(e) => data.metrics_error = Some(format!("{}: {}", metrics_path.display(), e)),
         }
-    } else {
-        data.metrics_error = Some("no session selected".to_string());
-    }
-
-    data.lm_lines = if let Some(path) = &opts.lm_log {
-        tail_lines(path, 20).unwrap_or_else(|e| vec![format!("LM log read error: {}", e)])
-    } else if let Some(session_dir) = selected_session {
-        let collector = session_dir.join("collector.out");
-        if collector.exists() {
-            tail_lines(&collector, 20)
-                .unwrap_or_else(|e| vec![format!("collector log error: {}", e)])
-        } else {
-            vec!["(no --lm-log supplied; showing session collector logs when present)".to_string()]
+        match read_metric_history(&metrics_path, 120) {
+            Ok(history) => data.history = Some(history),
+            Err(e) => data.history_error = Some(format!("{}: {}", metrics_path.display(), e)),
         }
     } else {
-        vec!["(no --lm-log supplied)".to_string()]
-    };
+        data.metrics_error = Some("no session selected".to_string());
+        data.history_error = Some("no session selected".to_string());
+    }
+
+    let log_source = resolve_log_source(opts, selected_session);
+    data.log_source = log_source.clone();
+
+    if let Some(path) = log_source {
+        data.lm_lines = tail_lines(&path, 20)
+            .unwrap_or_else(|e| vec![format!("log read error ({}): {}", path.display(), e)]);
+        match parse_model_attributes_from_log(&path) {
+            Ok(model) => data.model = model,
+            Err(e) => data.model_error = Some(format!("{}: {}", path.display(), e)),
+        }
+        if data.model.is_none() && data.model_error.is_none() {
+            data.model_error = Some(format!(
+                "no model-load attributes found in {}",
+                path.display()
+            ));
+        }
+    } else {
+        data.lm_lines = vec!["(no LM Studio or collector logs found)".to_string()];
+        data.model_error = Some("no log source available".to_string());
+    }
 
     data
 }
@@ -426,11 +475,19 @@ fn draw_home(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppStat
         .split(area);
     let left_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(8)])
+        .constraints([
+            Constraint::Length(8),
+            Constraint::Length(12),
+            Constraint::Min(8),
+        ])
         .split(cols[0]);
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(8)])
+        .constraints([
+            Constraint::Length(10),
+            Constraint::Length(6),
+            Constraint::Min(8),
+        ])
         .split(cols[1]);
 
     let metrics_lines = metrics_lines(state);
@@ -441,6 +498,7 @@ fn draw_home(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppStat
             .border_style(Style::default().fg(Color::Magenta)),
     );
     frame.render_widget(metrics, left_rows[0]);
+    draw_metric_charts(frame, left_rows[1], state);
 
     let top_lines = if state.snapshot.top_processes.is_empty() {
         vec![Line::from("(no process samples)")]
@@ -460,7 +518,17 @@ fn draw_home(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppStat
                 .border_style(Style::default().fg(Color::Yellow)),
         )
         .wrap(Wrap { trim: false });
-    frame.render_widget(top, left_rows[1]);
+    frame.render_widget(top, left_rows[2]);
+
+    let model_panel = Paragraph::new(model_lines(state))
+        .block(
+            Block::default()
+                .title("Loaded Model")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(model_panel, right_rows[0]);
 
     let session_lines = vec![
         Line::from(format!(
@@ -497,7 +565,7 @@ fn draw_home(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppStat
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Blue)),
     );
-    frame.render_widget(status_panel, right_rows[0]);
+    frame.render_widget(status_panel, right_rows[1]);
 
     let log_lines = if state.snapshot.lm_lines.is_empty() {
         vec![Line::from("(no logs)")]
@@ -512,12 +580,12 @@ fn draw_home(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppStat
     let logs = Paragraph::new(log_lines)
         .block(
             Block::default()
-                .title("LM/Collector Logs")
+                .title(log_panel_title(state))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Green)),
         )
         .wrap(Wrap { trim: false });
-    frame.render_widget(logs, right_rows[1]);
+    frame.render_widget(logs, right_rows[2]);
 }
 
 fn draw_start_form(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppState) {
@@ -683,6 +751,165 @@ fn metrics_lines(state: &AppState) -> Vec<Line<'static>> {
             m.lmstudio_rss_mb, m.llm_related_rss_mb, m.oom_kill
         )),
     ]
+}
+
+fn draw_metric_charts(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppState) {
+    if let Some(err) = &state.snapshot.history_error {
+        let panel = Paragraph::new(vec![Line::from(format!("error: {}", err))]).block(
+            Block::default()
+                .title("Graphs")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red)),
+        );
+        frame.render_widget(panel, area);
+        return;
+    }
+
+    let Some(history) = &state.snapshot.history else {
+        let panel = Paragraph::new(vec![Line::from("(no graph data)")]).block(
+            Block::default()
+                .title("Graphs")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red)),
+        );
+        frame.render_widget(panel, area);
+        return;
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    draw_sparkline(
+        frame,
+        rows[0],
+        &format!(
+            "CPU Util % (latest {})",
+            history.cpu_util_pct.last().copied().unwrap_or(0)
+        ),
+        &history.cpu_util_pct,
+        Color::Yellow,
+    );
+    draw_sparkline(
+        frame,
+        rows[1],
+        &format!(
+            "Mem Used MB (latest {})",
+            history.mem_used_mb.last().copied().unwrap_or(0)
+        ),
+        &history.mem_used_mb,
+        Color::Blue,
+    );
+    draw_sparkline(
+        frame,
+        rows[2],
+        &format!(
+            "GPU Busy % (latest {})",
+            history.gpu_busy_pct.last().copied().unwrap_or(0)
+        ),
+        &history.gpu_busy_pct,
+        Color::Green,
+    );
+    draw_sparkline(
+        frame,
+        rows[3],
+        &format!(
+            "LM Studio RSS MB (latest {})",
+            history.lmstudio_rss_mb.last().copied().unwrap_or(0)
+        ),
+        &history.lmstudio_rss_mb,
+        Color::Magenta,
+    );
+}
+
+fn draw_sparkline(
+    frame: &mut Frame<'_>,
+    area: ratatui::layout::Rect,
+    title: &str,
+    values: &[u64],
+    color: Color,
+) {
+    let max_value = values.iter().copied().max().unwrap_or(1).max(1);
+    let fallback = [0_u64];
+    let data = if values.is_empty() {
+        &fallback[..]
+    } else {
+        values
+    };
+    let spark = Sparkline::default()
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .bar_set(symbols::bar::NINE_LEVELS)
+        .style(Style::default().fg(color))
+        .max(max_value)
+        .data(data);
+    frame.render_widget(spark, area);
+}
+
+fn model_lines(state: &AppState) -> Vec<Line<'static>> {
+    if let Some(e) = &state.snapshot.model_error {
+        return vec![Line::from(format!("error: {}", e))];
+    }
+    let Some(m) = &state.snapshot.model else {
+        return vec![Line::from("(no model data)")];
+    };
+
+    let model_id = if !m.model_name.is_empty() {
+        m.model_name.as_str()
+    } else {
+        m.model_path.as_str()
+    };
+    let file_name = file_name_or_value(&m.model_path);
+
+    vec![
+        Line::from(format!("loaded_at={}", na(&m.loaded_at))),
+        Line::from(format!("model={}", na(model_id))),
+        Line::from(format!("file={}", na(&file_name))),
+        Line::from(format!(
+            "arch={} quant={} params={} size={}",
+            na(&m.architecture),
+            na(&m.quantization),
+            na(&m.params),
+            na(&m.file_size)
+        )),
+        Line::from(format!(
+            "ctx={} train_ctx={} parallel={} slots={}",
+            na(&m.runtime_ctx),
+            na(&m.train_ctx),
+            na(&m.parallel),
+            na(&m.slots)
+        )),
+        Line::from(format!(
+            "gpu={} offload={} kv_cache_gpu={}",
+            na(&m.gpu_device),
+            na(&m.gpu_offload),
+            na(&m.kv_cache_gpu)
+        )),
+        Line::from(format!(
+            "flash_attn={} kv_unified={} prompt_cache={}",
+            na(&m.flash_attn),
+            na(&m.kv_unified),
+            na(&m.prompt_cache_limit)
+        )),
+        Line::from(format!("warning={}", na(&m.warning))),
+    ]
+}
+
+fn log_panel_title(state: &AppState) -> String {
+    if let Some(path) = &state.snapshot.log_source {
+        return format!("Logs ({})", path.display());
+    }
+    "Logs".to_string()
 }
 
 fn form_line<T: ToString>(name: &str, value: T, selected: bool) -> Line<'static> {
@@ -940,6 +1167,345 @@ fn session_preview_lines(session_dir: &Path) -> Vec<Line<'static>> {
     lines
 }
 
+fn resolve_log_source(opts: &TuiOptions, selected_session: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = &opts.lm_log {
+        return Some(path.clone());
+    }
+    if let Some(path) = detect_lmstudio_server_log_path() {
+        return Some(path);
+    }
+    if let Some(session_dir) = selected_session {
+        let collector = session_dir.join("collector.out");
+        if collector.exists() {
+            return Some(collector);
+        }
+    }
+    None
+}
+
+fn detect_lmstudio_server_log_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let lmstudio_root = home.join(".lmstudio");
+    let state_path = lmstudio_root
+        .join(".internal")
+        .join("server-logs-state.json");
+
+    if let Ok(raw) = fs::read_to_string(&state_path) {
+        let base = json_extract_string(&raw, "filePathBase");
+        let idx = json_extract_u32(&raw, "index");
+        if let (Some(base), Some(idx)) = (base, idx) {
+            let candidate = lmstudio_root
+                .join("server-logs")
+                .join(format!("{}{}.log", base, idx));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    newest_server_log_path(&lmstudio_root.join("server-logs"))
+}
+
+fn json_extract_string(raw: &str, key: &str) -> Option<String> {
+    let marker = format!("\"{}\"", key);
+    let idx = raw.find(&marker)?;
+    let rest = &raw[idx + marker.len()..];
+    let colon = rest.find(':')?;
+    let mut chars = rest[colon + 1..].trim_start().chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(out),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn json_extract_u32(raw: &str, key: &str) -> Option<u32> {
+    let marker = format!("\"{}\"", key);
+    let idx = raw.find(&marker)?;
+    let rest = &raw[idx + marker.len()..];
+    let colon = rest.find(':')?;
+    let value = rest[colon + 1..].trim_start();
+    let digits = value
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn newest_server_log_path(root: &Path) -> Option<PathBuf> {
+    let month_dirs = fs::read_dir(root).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+
+    for month in month_dirs.flatten() {
+        let month_path = month.path();
+        if !month_path.is_dir() {
+            continue;
+        }
+        let files = match fs::read_dir(&month_path) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for entry in files.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("log") {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let replace = match &best {
+                None => true,
+                Some((best_time, best_path)) => {
+                    modified > *best_time || (modified == *best_time && path > *best_path)
+                }
+            };
+            if replace {
+                best = Some((modified, path));
+            }
+        }
+    }
+
+    best.map(|(_, path)| path)
+}
+
+fn parse_model_attributes_from_log(path: &Path) -> io::Result<Option<ModelAttributes>> {
+    let lines = tail_lines(path, 4000)?;
+    Ok(parse_model_attributes_from_lines(&lines))
+}
+
+fn parse_model_attributes_from_lines(lines: &[String]) -> Option<ModelAttributes> {
+    let mut current = ModelAttributes::default();
+    let mut latest: Option<ModelAttributes> = None;
+    let mut in_load_block = false;
+
+    for raw in lines {
+        let line = raw.trim_end();
+
+        if let Some(path) = line
+            .split("LlamaV4::load called with model path:")
+            .nth(1)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if in_load_block && has_model_identity(&current) {
+                latest = Some(current.clone());
+            }
+            current = ModelAttributes::default();
+            current.model_path = path.to_string();
+            current.loaded_at = extract_bracket_ts(line).unwrap_or_default();
+            in_load_block = true;
+        } else if let Some(path) = extract_between(line, "srv    load_model: loading model '", "'")
+        {
+            if !in_load_block {
+                current = ModelAttributes::default();
+                in_load_block = true;
+            }
+            if current.model_path.is_empty() {
+                current.model_path = path.to_string();
+            }
+            if current.loaded_at.is_empty() {
+                current.loaded_at = extract_bracket_ts(line).unwrap_or_default();
+            }
+        }
+
+        if !in_load_block {
+            continue;
+        }
+
+        if current.loaded_at.is_empty() {
+            if let Some(ts) = extract_bracket_ts(line) {
+                current.loaded_at = ts;
+            }
+        }
+
+        if line.contains("general.name") && line.contains(" = ") {
+            if let Some(v) = parse_after_equals(line) {
+                current.model_name = v;
+            }
+        }
+        if line.contains("general.architecture") && line.contains(" = ") {
+            if let Some(v) = parse_after_equals(line) {
+                current.architecture = v;
+            }
+        }
+        if line.contains("print_info: file type") {
+            if let Some(v) = parse_after_equals(line) {
+                current.quantization = v;
+            }
+        }
+        if line.contains("print_info: file size") {
+            if let Some(v) = parse_after_equals(line) {
+                current.file_size = v;
+            }
+        }
+        if line.contains("print_info: model params") {
+            if let Some(v) = parse_after_equals(line) {
+                current.params = v;
+            }
+        }
+        if line.contains("print_info: n_ctx_train") && current.train_ctx.is_empty() {
+            if let Some(v) = parse_after_equals(line) {
+                current.train_ctx = v;
+            }
+        }
+        if line.contains("mistral3.context_length")
+            || line.contains("llama.context_length")
+            || line.contains("general.context_length")
+        {
+            if current.train_ctx.is_empty() {
+                if let Some(v) = parse_after_equals(line) {
+                    current.train_ctx = v;
+                }
+            }
+        }
+        if line.contains("llama_context: n_ctx         =") {
+            if let Some(v) = parse_after_equals(line) {
+                current.runtime_ctx = v;
+            }
+        }
+        if line.contains("LlamaV4::load config:") {
+            if let Some(v) = parse_token_value(line, "n_parallel=") {
+                current.parallel = v;
+            }
+            if current.runtime_ctx.is_empty() {
+                if let Some(v) = parse_token_value(line, "n_ctx=") {
+                    current.runtime_ctx = v;
+                }
+            }
+            if current.kv_unified.is_empty() {
+                if let Some(v) = parse_token_value(line, "kv_unified=") {
+                    current.kv_unified = v;
+                }
+            }
+        }
+        if line.contains("initializing slots, n_slots =") {
+            if let Some(v) = line.split("n_slots =").nth(1).map(str::trim) {
+                current.slots = v.to_string();
+            }
+        }
+        if line.contains("llama_model_load_from_file_impl: using device") {
+            if let Some(v) = line.split("using device").nth(1).map(str::trim) {
+                current.gpu_device = v.to_string();
+            }
+        }
+        if line.contains("load_tensors: offloaded") && line.contains("layers to GPU") {
+            if let Some(v) = extract_between(line, "offloaded ", " layers to GPU") {
+                current.gpu_offload = v.to_string();
+            }
+        }
+        if line.contains("Offload KV Cache to GPU:") {
+            if let Some(v) = line.split("Offload KV Cache to GPU:").nth(1).map(str::trim) {
+                current.kv_cache_gpu = v.to_string();
+            }
+        }
+        if line.contains("llama_context: flash_attn") {
+            if let Some(v) = parse_after_equals(line) {
+                current.flash_attn = v;
+            }
+        }
+        if line.contains("llama_context: kv_unified") {
+            if let Some(v) = parse_after_equals(line) {
+                current.kv_unified = v;
+            }
+        }
+        if line.contains("prompt cache is enabled, size limit:") {
+            if let Some(v) = line
+                .split("prompt cache is enabled, size limit:")
+                .nth(1)
+                .map(str::trim)
+            {
+                current.prompt_cache_limit = v.to_string();
+            }
+        }
+        if current.warning.is_empty() && line.contains("failed to mlock") {
+            current.warning = "failed to mlock (RLIMIT_MEMLOCK)".to_string();
+        }
+        if line.contains("srv  update_slots: all slots are idle") && has_model_identity(&current) {
+            latest = Some(current.clone());
+            in_load_block = false;
+        }
+    }
+
+    if in_load_block && has_model_identity(&current) {
+        latest = Some(current);
+    }
+    latest
+}
+
+fn has_model_identity(model: &ModelAttributes) -> bool {
+    !model.model_path.trim().is_empty() || !model.model_name.trim().is_empty()
+}
+
+fn extract_bracket_ts(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_between<'a>(line: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let tail = line.split(start).nth(1)?;
+    Some(tail.split(end).next()?.trim())
+}
+
+fn parse_after_equals(line: &str) -> Option<String> {
+    let (_, rhs) = line.split_once('=')?;
+    let trimmed = rhs.trim().trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_token_value(line: &str, key: &str) -> Option<String> {
+    for token in line.split_whitespace() {
+        if let Some(value) = token.strip_prefix(key) {
+            let trimmed = value.trim().trim_end_matches(',');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn file_name_or_value(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn na(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { "n/a" } else { trimmed }
+}
+
 fn parse_key_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{}=", key);
     for line in text.lines() {
@@ -963,6 +1529,16 @@ fn read_latest_metrics(path: &Path) -> io::Result<MetricsSnapshot> {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("could not parse metrics rows from {}", path.display()),
+        )
+    })
+}
+
+fn read_metric_history(path: &Path, max_points: usize) -> io::Result<MetricsHistory> {
+    let text = fs::read_to_string(path)?;
+    parse_metric_history(&text, max_points).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("could not parse metrics history from {}", path.display()),
         )
     })
 }
@@ -1007,6 +1583,75 @@ fn parse_latest_metrics(text: &str) -> Option<MetricsSnapshot> {
         llm_related_rss_mb: pick(&values, &idx, "llm_related_rss_mb"),
         oom_kill: pick(&values, &idx, "oom_kill"),
     })
+}
+
+fn parse_metric_history(text: &str, max_points: usize) -> Option<MetricsHistory> {
+    if max_points == 0 {
+        return None;
+    }
+
+    let mut lines = text.lines();
+    let header = lines.next()?.trim();
+    if header.is_empty() {
+        return None;
+    }
+    let cols: Vec<&str> = header.split(',').collect();
+    let mut idx = HashMap::new();
+    for (i, col) in cols.iter().enumerate() {
+        idx.insert((*col).to_string(), i);
+    }
+
+    let cpu_idx = idx.get("cpu_util_pct").copied()?;
+    let mem_used_idx = idx.get("mem_used_mb").copied()?;
+    let gpu_busy_idx = idx.get("gpu_busy_pct").copied()?;
+    let lm_rss_idx = idx.get("lmstudio_rss_mb").copied()?;
+
+    let mut cpu = VecDeque::with_capacity(max_points);
+    let mut mem = VecDeque::with_capacity(max_points);
+    let mut gpu = VecDeque::with_capacity(max_points);
+    let mut lm_rss = VecDeque::with_capacity(max_points);
+    let mut row_count = 0usize;
+
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || line == header || line.starts_with("timestamp,") {
+            continue;
+        }
+        let row: Vec<&str> = line.split(',').collect();
+        push_history(&mut cpu, max_points, parse_u64_metric(&row, cpu_idx));
+        push_history(&mut mem, max_points, parse_u64_metric(&row, mem_used_idx));
+        push_history(&mut gpu, max_points, parse_u64_metric(&row, gpu_busy_idx));
+        push_history(&mut lm_rss, max_points, parse_u64_metric(&row, lm_rss_idx));
+        row_count += 1;
+    }
+
+    if row_count == 0 {
+        return None;
+    }
+
+    Some(MetricsHistory {
+        cpu_util_pct: cpu.into_iter().collect(),
+        mem_used_mb: mem.into_iter().collect(),
+        gpu_busy_pct: gpu.into_iter().collect(),
+        lmstudio_rss_mb: lm_rss.into_iter().collect(),
+    })
+}
+
+fn push_history(values: &mut VecDeque<u64>, max_points: usize, value: u64) {
+    if values.len() == max_points {
+        values.pop_front();
+    }
+    values.push_back(value);
+}
+
+fn parse_u64_metric(row: &[&str], idx: usize) -> u64 {
+    row.get(idx)
+        .copied()
+        .unwrap_or("0")
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .max(0.0)
+        .round() as u64
 }
 
 fn pick(values: &[&str], idx: &HashMap<String, usize>, key: &str) -> String {
@@ -1067,7 +1712,10 @@ fn tail_lines(path: &Path, max_lines: usize) -> io::Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_latest_metrics, parse_status_output};
+    use super::{
+        json_extract_string, json_extract_u32, parse_latest_metrics, parse_metric_history,
+        parse_model_attributes_from_lines, parse_status_output,
+    };
 
     #[test]
     fn parse_latest_metrics_uses_last_data_row() {
@@ -1092,5 +1740,57 @@ timestamp,cpu_util_pct,mem_available_mb,swap_used_mb,psi_some_avg10,psi_full_avg
             s.session_dir.as_ref().and_then(|p| p.to_str()),
             Some("/tmp/session")
         );
+    }
+
+    #[test]
+    fn parse_model_attributes_extracts_latest_load_block() {
+        let lines = vec![
+            "[2026-02-27 19:44:01][DEBUG] LlamaV4::load called with model path: /models/old.gguf"
+                .to_string(),
+            "print_info: model params          = 7 B".to_string(),
+            "[2026-02-27 19:45:01][DEBUG] LlamaV4::load called with model path: /models/new.gguf"
+                .to_string(),
+            "LlamaV4::load config: n_parallel=4 n_ctx=8192 kv_unified=true".to_string(),
+            "llama_model_loader: - kv   0: general.architecture str = mistral3".to_string(),
+            "llama_model_loader: - kv   2: general.name str = test_model".to_string(),
+            "print_info: file type   = Q4_K - Medium".to_string(),
+            "print_info: file size   = 7.67 GiB (4.88 BPW)".to_string(),
+            "print_info: model params          = 13.51 B".to_string(),
+            "llama_context: n_ctx         = 8192".to_string(),
+            "llama_context: flash_attn    = enabled".to_string(),
+            "load_tensors: offloaded 24/41 layers to GPU".to_string(),
+            "srv    load_model: initializing slots, n_slots = 4".to_string(),
+        ];
+
+        let model = parse_model_attributes_from_lines(&lines).expect("model parse");
+        assert_eq!(model.model_path, "/models/new.gguf");
+        assert_eq!(model.parallel, "4");
+        assert_eq!(model.runtime_ctx, "8192");
+        assert_eq!(model.gpu_offload, "24/41");
+        assert_eq!(model.slots, "4");
+        assert_eq!(model.quantization, "Q4_K - Medium");
+    }
+
+    #[test]
+    fn parse_metric_history_keeps_recent_points() {
+        let text = "timestamp,cpu_util_pct,mem_used_mb,gpu_busy_pct,lmstudio_rss_mb\n\
+2026-02-27T00:00:01+00:00,1.0,100,5,200\n\
+2026-02-27T00:00:02+00:00,2.0,110,6,220\n\
+2026-02-27T00:00:03+00:00,3.0,120,7,240\n";
+        let history = parse_metric_history(text, 2).expect("history parse");
+        assert_eq!(history.cpu_util_pct, vec![2, 3]);
+        assert_eq!(history.mem_used_mb, vec![110, 120]);
+        assert_eq!(history.gpu_busy_pct, vec![6, 7]);
+        assert_eq!(history.lmstudio_rss_mb, vec![220, 240]);
+    }
+
+    #[test]
+    fn parse_server_logs_state_extracts_base_and_index() {
+        let raw = "{\"lastWrittenFile\":{\"filePathBase\":\"2026-02/2026-02-27.\",\"index\":1}}";
+        assert_eq!(
+            json_extract_string(raw, "filePathBase").as_deref(),
+            Some("2026-02/2026-02-27.")
+        );
+        assert_eq!(json_extract_u32(raw, "index"), Some(1));
     }
 }

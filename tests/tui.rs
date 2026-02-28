@@ -92,7 +92,8 @@ fn tui_once_renders_metrics_and_logs() {
     assert!(stdout.contains("llm-monitor"), "{stdout}");
     assert!(stdout.contains("cpu_util_pct=7.0"), "{stdout}");
     assert!(stdout.contains("Top Processes"), "{stdout}");
-    assert!(stdout.contains("LM/Collector Logs"), "{stdout}");
+    assert!(stdout.contains("Loaded Model"), "{stdout}");
+    assert!(stdout.contains("Logs ("), "{stdout}");
     assert!(stdout.contains("token"), "{stdout}");
     assert!(stdout.contains("latency"), "{stdout}");
     assert!(stdout.contains("spike"), "{stdout}");
