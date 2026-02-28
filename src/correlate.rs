@@ -2,13 +2,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct CorrelateOptions {
-    pub session_dir: String,
-    pub lm_log: String,
+    pub session_dir: PathBuf,
+    pub lm_log: PathBuf,
     pub window_sec: i64,
     pub limit: usize,
 }
@@ -28,9 +28,9 @@ struct LmEvent {
 }
 
 pub fn run_correlate(opts: &CorrelateOptions) -> io::Result<()> {
-    let metrics_path = Path::new(&opts.session_dir).join("metrics.csv");
+    let metrics_path = opts.session_dir.join("metrics.csv");
     let hw = read_hw_samples(&metrics_path)?;
-    let lm = read_lm_events(Path::new(&opts.lm_log))?;
+    let lm = read_lm_events(&opts.lm_log)?;
 
     if hw.is_empty() {
         return Err(io::Error::new(
@@ -41,7 +41,10 @@ pub fn run_correlate(opts: &CorrelateOptions) -> io::Result<()> {
     if lm.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("no timestamped LM events parsed from {}", opts.lm_log),
+            format!(
+                "no timestamped LM events parsed from {}",
+                opts.lm_log.display()
+            ),
         ));
     }
 
@@ -56,10 +59,7 @@ pub fn run_correlate(opts: &CorrelateOptions) -> io::Result<()> {
         if let Some(sample) = nearest_within_window(&hw, event.epoch, opts.window_sec) {
             println!(
                 "{} | {} | {} [{}]",
-                event.ts,
-                event.msg,
-                sample.summary,
-                sample.ts
+                event.ts, event.msg, sample.summary, sample.ts
             );
             printed += 1;
         }
@@ -201,9 +201,20 @@ fn nearest_within_window(samples: &[HwSample], target: i64, window_sec: i64) -> 
         Err(i) => i,
     };
 
+    let mut candidates = Vec::with_capacity(3);
+    if idx > 0 {
+        candidates.push(idx - 1);
+    }
+    if idx < samples.len() {
+        candidates.push(idx);
+    }
+    if idx + 1 < samples.len() {
+        candidates.push(idx + 1);
+    }
+
     let mut best: Option<&HwSample> = None;
     let mut best_diff = i64::MAX;
-    for cand_idx in [idx.saturating_sub(1), idx, (idx + 1).min(samples.len() - 1)] {
+    for cand_idx in candidates {
         let s = &samples[cand_idx];
         let diff = (s.epoch - target).abs();
         if diff < best_diff {
@@ -211,11 +222,7 @@ fn nearest_within_window(samples: &[HwSample], target: i64, window_sec: i64) -> 
             best_diff = diff;
         }
     }
-    if best_diff <= window_sec {
-        best
-    } else {
-        None
-    }
+    if best_diff <= window_sec { best } else { None }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -225,4 +232,46 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out = s.chars().take(max).collect::<String>();
     out.push_str("...");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HwSample, nearest_within_window, truncate};
+
+    #[test]
+    fn nearest_sample_respects_window() {
+        let samples = vec![
+            HwSample {
+                epoch: 10,
+                ts: "t1".to_string(),
+                summary: "a".to_string(),
+            },
+            HwSample {
+                epoch: 20,
+                ts: "t2".to_string(),
+                summary: "b".to_string(),
+            },
+            HwSample {
+                epoch: 30,
+                ts: "t3".to_string(),
+                summary: "c".to_string(),
+            },
+        ];
+
+        let nearest = nearest_within_window(&samples, 22, 3).expect("nearest");
+        assert_eq!(nearest.epoch, 20);
+        assert!(nearest_within_window(&samples, 22, 1).is_none());
+        assert_eq!(
+            nearest_within_window(&samples, 999, 1000)
+                .expect("nearest beyond range")
+                .epoch,
+            30
+        );
+    }
+
+    #[test]
+    fn truncate_appends_ellipsis() {
+        assert_eq!(truncate("abcdef", 3), "abc...");
+        assert_eq!(truncate("abc", 3), "abc");
+    }
 }

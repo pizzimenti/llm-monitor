@@ -1,8 +1,10 @@
 mod collector;
 mod config;
+mod correlate;
 mod lifecycle;
 mod modes;
 mod probe;
+mod tui;
 
 use std::env;
 use std::error::Error;
@@ -15,6 +17,7 @@ use std::time::Duration;
 
 use collector::{CollectMetadata, run_collect_loop};
 use config::AppConfig;
+use correlate::{CorrelateOptions, run_correlate};
 use lifecycle::{
     current_uid_gid, detach_session, is_effective_root, is_pid_running, pid_file_path,
     pid_matches_monitor_collector, read_trimmed, send_sigkill, send_sigterm, session_file_path,
@@ -22,6 +25,7 @@ use lifecycle::{
 };
 use modes::{EscalationBackend, RequireMetrics, RunMode};
 use probe::{AccessState, ProbeItem, ProbeReport, run_probe};
+use tui::{TuiOptions, run_tui};
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
@@ -48,6 +52,23 @@ struct ProbeOptions {
     require_metrics: RequireMetrics,
 }
 
+#[derive(Clone, Debug)]
+struct CorrelateCliOptions {
+    session_dir: PathBuf,
+    lm_log: PathBuf,
+    window_sec: i64,
+    limit: usize,
+}
+
+#[derive(Clone, Debug)]
+struct TuiCliOptions {
+    session_dir: Option<PathBuf>,
+    lm_log: Option<PathBuf>,
+    refresh_ms: u64,
+    top_n: usize,
+    once: bool,
+}
+
 fn usage() {
     eprintln!(
         "Usage:
@@ -59,6 +80,10 @@ fn usage() {
   llm-monitor status
   llm-monitor probe [--mode user|auto|privileged]
                     [--require-metrics core|gpu|full]
+  llm-monitor correlate --session-dir <path> --lm-log <path>
+                        [--window-sec <seconds>] [--limit <rows>]
+  llm-monitor tui [--session-dir <path>] [--lm-log <path>]
+                  [--refresh-ms <ms>] [--top-n <rows>] [--once]
 
 Environment:
   PROJECT_ROOT        Project base directory (default: current dir or parent of bin dir)
@@ -83,6 +108,18 @@ fn parse_f64(name: &str, value: &str) -> AppResult<f64> {
         return Err(format!("{} must be > 0, got {}", name, value).into());
     }
     Ok(parsed)
+}
+
+fn parse_i64(name: &str, value: &str) -> AppResult<i64> {
+    value
+        .parse::<i64>()
+        .map_err(|e| format!("invalid {} '{}': {}", name, value, e).into())
+}
+
+fn parse_usize(name: &str, value: &str) -> AppResult<usize> {
+    value
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {} '{}': {}", name, value, e).into())
 }
 
 fn parse_start_options(args: &[String], cfg: &AppConfig) -> AppResult<StartOptions> {
@@ -188,6 +225,142 @@ fn parse_probe_options(args: &[String]) -> AppResult<ProbeOptions> {
     Ok(ProbeOptions {
         mode,
         require_metrics,
+    })
+}
+
+fn parse_correlate_options(args: &[String]) -> AppResult<CorrelateCliOptions> {
+    let mut session_dir: Option<PathBuf> = None;
+    let mut lm_log: Option<PathBuf> = None;
+    let mut window_sec: i64 = 3;
+    let mut limit: usize = 200;
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let token = &args[idx];
+        match token.as_str() {
+            "--session-dir" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --session-dir".into());
+                };
+                session_dir = Some(PathBuf::from(v));
+            }
+            "--lm-log" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --lm-log".into());
+                };
+                lm_log = Some(PathBuf::from(v));
+            }
+            "--window-sec" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --window-sec".into());
+                };
+                window_sec = parse_i64("window-sec", v)?;
+                if window_sec < 0 {
+                    return Err("--window-sec must be >= 0".into());
+                }
+            }
+            "--limit" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --limit".into());
+                };
+                limit = parse_usize("limit", v)?;
+                if limit == 0 {
+                    return Err("--limit must be > 0".into());
+                }
+            }
+            _ if token.starts_with("--") => {
+                return Err(format!("unknown option '{}'", token).into());
+            }
+            _ => {
+                return Err(format!("unexpected argument '{}'", token).into());
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(session_dir) = session_dir else {
+        return Err("missing required option --session-dir".into());
+    };
+    let Some(lm_log) = lm_log else {
+        return Err("missing required option --lm-log".into());
+    };
+
+    Ok(CorrelateCliOptions {
+        session_dir,
+        lm_log,
+        window_sec,
+        limit,
+    })
+}
+
+fn parse_tui_options(args: &[String]) -> AppResult<TuiCliOptions> {
+    let mut session_dir: Option<PathBuf> = None;
+    let mut lm_log: Option<PathBuf> = None;
+    let mut refresh_ms: u64 = 1000;
+    let mut top_n: usize = 10;
+    let mut once = false;
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let token = &args[idx];
+        match token.as_str() {
+            "--session-dir" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --session-dir".into());
+                };
+                session_dir = Some(PathBuf::from(v));
+            }
+            "--lm-log" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --lm-log".into());
+                };
+                lm_log = Some(PathBuf::from(v));
+            }
+            "--refresh-ms" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --refresh-ms".into());
+                };
+                refresh_ms = parse_u64("refresh-ms", v)?;
+                if refresh_ms == 0 {
+                    return Err("--refresh-ms must be > 0".into());
+                }
+            }
+            "--top-n" => {
+                idx += 1;
+                let Some(v) = args.get(idx) else {
+                    return Err("missing value for --top-n".into());
+                };
+                top_n = parse_usize("top-n", v)?;
+                if top_n == 0 {
+                    return Err("--top-n must be > 0".into());
+                }
+            }
+            "--once" => {
+                once = true;
+            }
+            _ if token.starts_with("--") => {
+                return Err(format!("unknown option '{}'", token).into());
+            }
+            _ => {
+                return Err(format!("unexpected argument '{}'", token).into());
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(TuiCliOptions {
+        session_dir,
+        lm_log,
+        refresh_ms,
+        top_n,
+        once,
     })
 }
 
@@ -746,6 +919,41 @@ fn collect_command(args: &[String]) -> AppResult<()> {
     run_collect_loop(&session_dir, interval, top_every, &meta)
 }
 
+fn correlate_command(opts: CorrelateCliOptions) -> AppResult<()> {
+    run_correlate(&CorrelateOptions {
+        session_dir: opts.session_dir,
+        lm_log: opts.lm_log,
+        window_sec: opts.window_sec,
+        limit: opts.limit,
+    })?;
+    Ok(())
+}
+
+fn tui_command(cfg: &AppConfig, opts: TuiCliOptions) -> AppResult<()> {
+    cfg.ensure_dirs()?;
+    let session_dir = if let Some(path) = opts.session_dir {
+        path
+    } else {
+        let sessf = session_file_path(cfg);
+        let Some(path) = read_trimmed(&sessf)? else {
+            return Err(
+                "no session selected; pass --session-dir or run start/status to set current_session"
+                    .into(),
+            );
+        };
+        PathBuf::from(path)
+    };
+
+    run_tui(&TuiOptions {
+        session_dir,
+        lm_log: opts.lm_log,
+        refresh_ms: opts.refresh_ms,
+        top_n: opts.top_n,
+        once: opts.once,
+    })?;
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -800,6 +1008,33 @@ fn main() {
             Ok(())
         }
         "collect" => collect_command(&args),
+        "correlate" => {
+            let opts = match parse_correlate_options(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            correlate_command(opts)
+        }
+        "tui" => {
+            let cfg = match AppConfig::load() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let opts = match parse_tui_options(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            tui_command(&cfg, opts)
+        }
         _ => {
             usage();
             Err("invalid command".into())
