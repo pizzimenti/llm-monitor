@@ -1,1 +1,6 @@
 /target
+
+# Runtime/session artifacts
+/logs/sessions/
+/state/current_session
+/reports/
