@@ -3,4 +3,5 @@
 # Runtime/session artifacts
 /logs/sessions/
 /state/current_session
+/state/monitor.pid
 /reports/
