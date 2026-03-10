@@ -126,11 +126,11 @@ impl Default for StartFormState {
     fn default() -> Self {
         Self {
             field_idx: 0,
-            interval_idx: 2,  // 2.0s
-            top_every_idx: 3, // 15
+            interval_idx: 1,  // 1.0s
+            top_every_idx: 2, // 5
             mode_idx: 1,      // auto
-            require_idx: 0,   // core
-            escalate_idx: 0,  // none
+            require_idx: 2,   // full
+            escalate_idx: 1,  // sudo
         }
     }
 }

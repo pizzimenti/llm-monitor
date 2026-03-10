@@ -31,13 +31,13 @@ impl AppConfig {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(2);
+            .unwrap_or(1);
 
         let top_every_default = env::var("TOP_EVERY_DEFAULT")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(15);
+            .unwrap_or(5);
 
         validate_existing_root(&project_root, "PROJECT_ROOT")?;
 

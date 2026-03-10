@@ -4,6 +4,7 @@
 
 `llm-monitor` is a Linux-first hardware and process monitor for local LLM sessions (including LM Studio workflows).  
 It collects low-level system signals to help diagnose slowdowns, instability, and resource bottlenecks during inference or tuning.
+The preferred workflow is script-first: start capture, exercise the model, stop capture, then inspect the raw logs with your own tools or another LLM.
 
 The project is authored and copyrighted by Bradley Pizzimenti and was built with assistance from Codex-5.3.
 
@@ -13,7 +14,7 @@ The project is authored and copyrighted by Bradley Pizzimenti and was built with
 
 - Linux
 - Rust toolchain (`cargo`)
-- Optional for privileged collection paths: `sudo` and/or `systemd-run`
+- `sudo` (recommended for default full-metrics auto escalation)
 
 ### Build
 
@@ -27,8 +28,8 @@ cargo build
 ./target/debug/llm-monitor start
 ./target/debug/llm-monitor status
 ./target/debug/llm-monitor stop
-./target/debug/llm-monitor probe --mode auto --require-metrics full
-./target/debug/llm-monitor tui
+./target/debug/llm-monitor probe
+./target/debug/llm-monitor note --current --kind latency --message "first token felt slow"
 ```
 
 ### Correlate LM Studio logs with hardware metrics
@@ -41,7 +42,65 @@ cargo build
   [--limit 200]
 ```
 
-### TUI dashboard
+### Session notes
+
+Append timestamped observations while a run is in progress:
+
+```bash
+./target/debug/llm-monitor note --current --kind quality --message "hallucinated file path"
+./target/debug/llm-monitor note --current --kind memory --message "desktop became sluggish during long output"
+```
+
+Notes are written to `logs/sessions/<timestamp>/notes.log`.
+
+### Start options
+
+```bash
+./target/debug/llm-monitor start <interval_seconds> <top_every_samples> \
+  --mode user|auto|privileged \
+  --require-metrics core|gpu|full \
+  --escalate none|sudo|systemd \
+  [--label <name>] \
+  [--model <name>] \
+  [--variant <name>] \
+  [--target-context <tokens>] \
+  [--prompt-set <name>] \
+  [--lm-log <path>] \
+  [--notes <text>]
+```
+
+The extra benchmark fields are copied into `session_info.txt` so the run stays self-describing.
+
+### Qwen benchmark workflow
+
+For a first Qwen 3.5 9B 4k pass:
+
+```bash
+LM_LOG=$(ls -t ~/.lmstudio/server-logs/*/*.log | head -1)
+
+./target/debug/llm-monitor start 1 5 \
+  --mode auto \
+  --require-metrics full \
+  --label qwen-3.5-9b-4k \
+  --model qwen3.5-9b \
+  --variant 4k \
+  --target-context 4096 \
+  --prompt-set baseline \
+  --lm-log "$LM_LOG"
+```
+
+Then:
+- Load the model in LM Studio.
+- Run the prompts you care about.
+- Add notes with `llm-monitor note --current ...` when something looks wrong or impressive.
+- Stop capture with `./target/debug/llm-monitor stop`.
+- Correlate with LM Studio logs using `llm-monitor correlate`.
+
+Keep offload, threads, cache, and related LM Studio settings fixed between the 4k and 6k passes unless you are explicitly testing those knobs.
+
+### Optional TUI
+
+The TUI still exists, but it is optional and not the primary workflow.
 
 ```bash
 ./target/debug/llm-monitor tui \
@@ -67,22 +126,20 @@ For scripting/tests:
 ./target/debug/llm-monitor tui --session-dir logs/sessions/<session-id> --once
 ```
 
-### Start options
-
-```bash
-./target/debug/llm-monitor start <interval_seconds> <top_every_samples> \
-  --mode user|auto|privileged \
-  --require-metrics core|gpu|full \
-  --escalate none|sudo|systemd
-```
+Default `start` profile (no flags):
+- `interval_seconds=1`
+- `top_every_samples=5`
+- `mode=auto`
+- `require_metrics=full`
+- `escalate=sudo` (unless already running as root)
 
 ### Environment variables
 
 - `PROJECT_ROOT` (default: current project)
 - `LOG_ROOT` (default: `<project>/logs/sessions`)
 - `STATE_ROOT` (default: `<project>/state`)
-- `INTERVAL_DEFAULT` (default: `2`)
-- `TOP_EVERY_DEFAULT` (default: `15`)
+- `INTERVAL_DEFAULT` (default: `1`)
+- `TOP_EVERY_DEFAULT` (default: `5`)
 
 ### Output files
 

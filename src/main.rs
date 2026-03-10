@@ -36,14 +36,28 @@ const ENV_PROBE_SUMMARY: &str = "LLM_MONITOR_PROBE_SUMMARY";
 const ENV_OWNER_UID: &str = "LLM_MONITOR_OWNER_UID";
 const ENV_OWNER_GID: &str = "LLM_MONITOR_OWNER_GID";
 const ENV_PID_FILE: &str = "LLM_MONITOR_PID_FILE";
+const ENV_BENCHMARK_LABEL: &str = "LLM_MONITOR_BENCHMARK_LABEL";
+const ENV_BENCHMARK_MODEL: &str = "LLM_MONITOR_BENCHMARK_MODEL";
+const ENV_BENCHMARK_VARIANT: &str = "LLM_MONITOR_BENCHMARK_VARIANT";
+const ENV_BENCHMARK_TARGET_CONTEXT: &str = "LLM_MONITOR_BENCHMARK_TARGET_CONTEXT";
+const ENV_BENCHMARK_PROMPT_SET: &str = "LLM_MONITOR_BENCHMARK_PROMPT_SET";
+const ENV_BENCHMARK_LM_LOG: &str = "LLM_MONITOR_BENCHMARK_LM_LOG";
+const ENV_BENCHMARK_NOTES: &str = "LLM_MONITOR_BENCHMARK_NOTES";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct StartOptions {
     interval: f64,
     top_every: u64,
     mode: RunMode,
     require_metrics: RequireMetrics,
     escalation: EscalationBackend,
+    benchmark_label: String,
+    benchmark_model: String,
+    benchmark_variant: String,
+    benchmark_target_context: String,
+    benchmark_prompt_set: String,
+    benchmark_lm_log: String,
+    benchmark_notes: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +83,14 @@ struct TuiCliOptions {
     once: bool,
 }
 
+#[derive(Clone, Debug)]
+struct NoteCliOptions {
+    session_dir: Option<PathBuf>,
+    current: bool,
+    kind: String,
+    message: String,
+}
+
 fn usage() {
     eprintln!(
         "Usage:
@@ -82,15 +104,22 @@ fn usage() {
                     [--require-metrics core|gpu|full]
   llm-monitor correlate --session-dir <path> --lm-log <path>
                         [--window-sec <seconds>] [--limit <rows>]
+  llm-monitor note (--session-dir <path> | --current)
+                   --kind <quality|bug|latency|memory|other>
+                   --message <text>
   llm-monitor tui [--session-dir <path>] [--lm-log <path>]
                   [--refresh-ms <ms>] [--top-n <rows>] [--once]
+
+Defaults:
+  start mode=auto require_metrics=full escalate=sudo (unless running as root)
+  probe mode=auto require_metrics=full
 
 Environment:
   PROJECT_ROOT        Project base directory (default: current dir or parent of bin dir)
   LOG_ROOT            Directory for monitor sessions (default: <project>/logs/sessions)
   STATE_ROOT          Directory for pid/session pointers (default: <project>/state)
-  INTERVAL_DEFAULT    Default sampling interval seconds (default: 2)
-  TOP_EVERY_DEFAULT   Write top-process snapshot every N samples (default: 15)"
+  INTERVAL_DEFAULT    Default sampling interval seconds (default: 1)
+  TOP_EVERY_DEFAULT   Write top-process snapshot every N samples (default: 5)"
     );
 }
 
@@ -125,9 +154,20 @@ fn parse_usize(name: &str, value: &str) -> AppResult<usize> {
 fn parse_start_options(args: &[String], cfg: &AppConfig) -> AppResult<StartOptions> {
     let mut interval: Option<f64> = None;
     let mut top_every: Option<u64> = None;
-    let mut mode = RunMode::User;
-    let mut require_metrics = RequireMetrics::Core;
-    let mut escalation = EscalationBackend::None;
+    let mut mode = RunMode::Auto;
+    let mut require_metrics = RequireMetrics::Full;
+    let mut escalation = if is_effective_root() {
+        EscalationBackend::None
+    } else {
+        EscalationBackend::Sudo
+    };
+    let mut benchmark_label = String::new();
+    let mut benchmark_model = String::new();
+    let mut benchmark_variant = String::new();
+    let mut benchmark_target_context = String::new();
+    let mut benchmark_prompt_set = String::new();
+    let mut benchmark_lm_log = String::new();
+    let mut benchmark_notes = String::new();
 
     let mut idx = 2;
     while idx < args.len() {
@@ -157,6 +197,49 @@ fn parse_start_options(args: &[String], cfg: &AppConfig) -> AppResult<StartOptio
                 escalation = EscalationBackend::parse(v)
                     .ok_or_else(|| format!("invalid --escalate '{}'", v.as_str()))?;
             }
+            "--label" => {
+                idx += 1;
+                benchmark_label = args.get(idx).ok_or("missing value for --label")?.to_string();
+            }
+            "--model" => {
+                idx += 1;
+                benchmark_model = args.get(idx).ok_or("missing value for --model")?.to_string();
+            }
+            "--variant" => {
+                idx += 1;
+                benchmark_variant = args
+                    .get(idx)
+                    .ok_or("missing value for --variant")?
+                    .to_string();
+            }
+            "--target-context" => {
+                idx += 1;
+                benchmark_target_context = args
+                    .get(idx)
+                    .ok_or("missing value for --target-context")?
+                    .to_string();
+            }
+            "--prompt-set" => {
+                idx += 1;
+                benchmark_prompt_set = args
+                    .get(idx)
+                    .ok_or("missing value for --prompt-set")?
+                    .to_string();
+            }
+            "--lm-log" => {
+                idx += 1;
+                benchmark_lm_log = args
+                    .get(idx)
+                    .ok_or("missing value for --lm-log")?
+                    .to_string();
+            }
+            "--notes" => {
+                idx += 1;
+                benchmark_notes = args
+                    .get(idx)
+                    .ok_or("missing value for --notes")?
+                    .to_string();
+            }
             _ if token.starts_with("--") => {
                 return Err(format!("unknown option '{}'", token).into());
             }
@@ -185,12 +268,19 @@ fn parse_start_options(args: &[String], cfg: &AppConfig) -> AppResult<StartOptio
         mode,
         require_metrics,
         escalation,
+        benchmark_label,
+        benchmark_model,
+        benchmark_variant,
+        benchmark_target_context,
+        benchmark_prompt_set,
+        benchmark_lm_log,
+        benchmark_notes,
     })
 }
 
 fn parse_probe_options(args: &[String]) -> AppResult<ProbeOptions> {
-    let mut mode = RunMode::User;
-    let mut require_metrics = RequireMetrics::Core;
+    let mut mode = RunMode::Auto;
+    let mut require_metrics = RequireMetrics::Full;
 
     let mut idx = 2;
     while idx < args.len() {
@@ -361,6 +451,47 @@ fn parse_tui_options(args: &[String]) -> AppResult<TuiCliOptions> {
         refresh_ms,
         top_n,
         once,
+    })
+}
+
+fn parse_note_options(args: &[String]) -> AppResult<NoteCliOptions> {
+    let mut session_dir = None;
+    let mut current = false;
+    let mut kind = String::new();
+    let mut message = String::new();
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let token = &args[idx];
+        match token.as_str() {
+            "--session-dir" => {
+                idx += 1;
+                session_dir = Some(PathBuf::from(
+                    args.get(idx).ok_or("missing value for --session-dir")?,
+                ));
+            }
+            "--current" => current = true,
+            "--kind" => {
+                idx += 1;
+                kind = args.get(idx).ok_or("missing value for --kind")?.to_string();
+            }
+            "--message" => {
+                idx += 1;
+                message = args.get(idx).ok_or("missing value for --message")?.to_string();
+            }
+            _ if token.starts_with("--") => {
+                return Err(format!("unknown option '{}'", token).into());
+            }
+            _ => return Err(format!("unexpected argument '{}'", token).into()),
+        }
+        idx += 1;
+    }
+
+    Ok(NoteCliOptions {
+        session_dir,
+        current,
+        kind,
+        message,
     })
 }
 
@@ -567,6 +698,13 @@ fn spawn_collector(
                 opts.require_metrics,
                 EscalationBackend::None,
                 probe_summary,
+                &opts.benchmark_label,
+                &opts.benchmark_model,
+                &opts.benchmark_variant,
+                &opts.benchmark_target_context,
+                &opts.benchmark_prompt_set,
+                &opts.benchmark_lm_log,
+                &opts.benchmark_notes,
                 owner,
                 pidf,
             );
@@ -586,14 +724,21 @@ fn spawn_collector(
         }
         EscalationBackend::Sudo => {
             let preserve = format!(
-                "--preserve-env=PROJECT_ROOT,LOG_ROOT,STATE_ROOT,{},{},{},{},{},{},{}",
+                "--preserve-env=PROJECT_ROOT,LOG_ROOT,STATE_ROOT,{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 ENV_MODE,
                 ENV_REQUIRE_METRICS,
                 ENV_ESCALATION,
                 ENV_PROBE_SUMMARY,
                 ENV_OWNER_UID,
                 ENV_OWNER_GID,
-                ENV_PID_FILE
+                ENV_PID_FILE,
+                ENV_BENCHMARK_LABEL,
+                ENV_BENCHMARK_MODEL,
+                ENV_BENCHMARK_VARIANT,
+                ENV_BENCHMARK_TARGET_CONTEXT,
+                ENV_BENCHMARK_PROMPT_SET,
+                ENV_BENCHMARK_LM_LOG,
+                ENV_BENCHMARK_NOTES
             );
 
             let mut cmd = Command::new("sudo");
@@ -609,6 +754,13 @@ fn spawn_collector(
                 opts.require_metrics,
                 EscalationBackend::Sudo,
                 probe_summary,
+                &opts.benchmark_label,
+                &opts.benchmark_model,
+                &opts.benchmark_variant,
+                &opts.benchmark_target_context,
+                &opts.benchmark_prompt_set,
+                &opts.benchmark_lm_log,
+                &opts.benchmark_notes,
                 owner,
                 pidf,
             );
@@ -653,6 +805,23 @@ fn spawn_collector(
                 format!("{}={}", ENV_PROBE_SUMMARY, probe_summary),
                 "--setenv".to_string(),
                 format!("{}={}", ENV_PID_FILE, pidf.display()),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_LABEL, opts.benchmark_label),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_MODEL, opts.benchmark_model),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_VARIANT, opts.benchmark_variant),
+                "--setenv".to_string(),
+                format!(
+                    "{}={}",
+                    ENV_BENCHMARK_TARGET_CONTEXT, opts.benchmark_target_context
+                ),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_PROMPT_SET, opts.benchmark_prompt_set),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_LM_LOG, opts.benchmark_lm_log),
+                "--setenv".to_string(),
+                format!("{}={}", ENV_BENCHMARK_NOTES, opts.benchmark_notes),
             ];
             if let Some((uid, gid)) = owner {
                 systemd_args.extend_from_slice(&[
@@ -753,6 +922,13 @@ fn apply_collect_env(
     require_metrics: RequireMetrics,
     escalation: EscalationBackend,
     probe_summary: &str,
+    benchmark_label: &str,
+    benchmark_model: &str,
+    benchmark_variant: &str,
+    benchmark_target_context: &str,
+    benchmark_prompt_set: &str,
+    benchmark_lm_log: &str,
+    benchmark_notes: &str,
     owner: Option<(u32, u32)>,
     pidf: &Path,
 ) {
@@ -763,6 +939,13 @@ fn apply_collect_env(
         .env(ENV_REQUIRE_METRICS, require_metrics.as_str())
         .env(ENV_ESCALATION, escalation.as_str())
         .env(ENV_PROBE_SUMMARY, probe_summary)
+        .env(ENV_BENCHMARK_LABEL, benchmark_label)
+        .env(ENV_BENCHMARK_MODEL, benchmark_model)
+        .env(ENV_BENCHMARK_VARIANT, benchmark_variant)
+        .env(ENV_BENCHMARK_TARGET_CONTEXT, benchmark_target_context)
+        .env(ENV_BENCHMARK_PROMPT_SET, benchmark_prompt_set)
+        .env(ENV_BENCHMARK_LM_LOG, benchmark_lm_log)
+        .env(ENV_BENCHMARK_NOTES, benchmark_notes)
         .env(ENV_PID_FILE, pidf);
     if let Some((uid, gid)) = owner {
         cmd.env(ENV_OWNER_UID, uid.to_string())
@@ -912,6 +1095,13 @@ fn collect_command(args: &[String]) -> AppResult<()> {
         require_metrics: env::var(ENV_REQUIRE_METRICS).unwrap_or_default(),
         escalation: env::var(ENV_ESCALATION).unwrap_or_default(),
         probe_summary: env::var(ENV_PROBE_SUMMARY).unwrap_or_default(),
+        benchmark_label: env::var(ENV_BENCHMARK_LABEL).unwrap_or_default(),
+        benchmark_model: env::var(ENV_BENCHMARK_MODEL).unwrap_or_default(),
+        benchmark_variant: env::var(ENV_BENCHMARK_VARIANT).unwrap_or_default(),
+        benchmark_target_context: env::var(ENV_BENCHMARK_TARGET_CONTEXT).unwrap_or_default(),
+        benchmark_prompt_set: env::var(ENV_BENCHMARK_PROMPT_SET).unwrap_or_default(),
+        benchmark_lm_log: env::var(ENV_BENCHMARK_LM_LOG).unwrap_or_default(),
+        benchmark_notes: env::var(ENV_BENCHMARK_NOTES).unwrap_or_default(),
         owner_uid,
         owner_gid,
     };
@@ -941,6 +1131,45 @@ fn tui_command(cfg: &AppConfig, opts: TuiCliOptions) -> AppResult<()> {
         top_n: opts.top_n,
         once: opts.once,
     })?;
+    Ok(())
+}
+
+fn note_command(cfg: &AppConfig, opts: NoteCliOptions) -> AppResult<()> {
+    cfg.ensure_dirs()?;
+    let session_dir = match (opts.session_dir, opts.current) {
+        (Some(path), false) => path,
+        (None, true) => {
+            let Some(raw) = read_trimmed(&session_file_path(cfg))? else {
+                return Err("no current session is recorded".into());
+            };
+            PathBuf::from(raw)
+        }
+        (Some(_), true) => return Err("choose either --session-dir or --current, not both".into()),
+        (None, false) => return Err("missing required option --session-dir or --current".into()),
+    };
+
+    if opts.kind.trim().is_empty() {
+        return Err("--kind must not be empty".into());
+    }
+    if opts.message.trim().is_empty() {
+        return Err("--message must not be empty".into());
+    }
+
+    let note_path = session_dir.join("notes.log");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&note_path)?;
+    use std::io::Write;
+    writeln!(
+        file,
+        "[{}] {} {}",
+        lifecycle::iso8601_now(),
+        opts.kind.trim(),
+        opts.message.trim()
+    )?;
+    println!("note_path={}", note_path.display());
+    println!("session_dir={}", session_dir.display());
     Ok(())
 }
 
@@ -1024,6 +1253,23 @@ fn main() {
                 }
             };
             tui_command(&cfg, opts)
+        }
+        "note" => {
+            let cfg = match AppConfig::load() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let opts = match parse_note_options(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            note_command(&cfg, opts)
         }
         _ => {
             usage();

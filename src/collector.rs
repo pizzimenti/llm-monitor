@@ -21,6 +21,13 @@ pub struct CollectMetadata {
     pub require_metrics: String,
     pub escalation: String,
     pub probe_summary: String,
+    pub benchmark_label: String,
+    pub benchmark_model: String,
+    pub benchmark_variant: String,
+    pub benchmark_target_context: String,
+    pub benchmark_prompt_set: String,
+    pub benchmark_lm_log: String,
+    pub benchmark_notes: String,
     pub owner_uid: Option<u32>,
     pub owner_gid: Option<u32>,
 }
@@ -67,6 +74,33 @@ pub fn run_collect_loop(
     }
     if !meta.probe_summary.is_empty() {
         info.push_str(&format!("probe_summary={}\n", meta.probe_summary));
+    }
+    if !meta.benchmark_label.is_empty() {
+        info.push_str(&format!("benchmark_label={}\n", meta.benchmark_label));
+    }
+    if !meta.benchmark_model.is_empty() {
+        info.push_str(&format!("benchmark_model={}\n", meta.benchmark_model));
+    }
+    if !meta.benchmark_variant.is_empty() {
+        info.push_str(&format!("benchmark_variant={}\n", meta.benchmark_variant));
+    }
+    if !meta.benchmark_target_context.is_empty() {
+        info.push_str(&format!(
+            "benchmark_target_context={}\n",
+            meta.benchmark_target_context
+        ));
+    }
+    if !meta.benchmark_prompt_set.is_empty() {
+        info.push_str(&format!(
+            "benchmark_prompt_set={}\n",
+            meta.benchmark_prompt_set
+        ));
+    }
+    if !meta.benchmark_lm_log.is_empty() {
+        info.push_str(&format!("benchmark_lm_log={}\n", meta.benchmark_lm_log));
+    }
+    if !meta.benchmark_notes.is_empty() {
+        info.push_str(&format!("benchmark_notes={}\n", meta.benchmark_notes));
     }
     write_truncate_nofollow(&info_path, &info)?;
     maybe_fix_owner(&session_dir.join("session_info.txt"), meta);
