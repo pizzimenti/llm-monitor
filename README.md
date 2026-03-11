@@ -71,7 +71,65 @@ Notes are written to `logs/sessions/<timestamp>/notes.log`.
 
 The extra benchmark fields are copied into `session_info.txt` so the run stays self-describing.
 
-### Qwen benchmark workflow
+### Server-driven LM Studio benchmark
+
+Use this when LM Studio local server is enabled and you want raw request/response artifacts captured inside the active session.
+
+1. Start capture as usual:
+
+```bash
+LM_LOG=$(ls -t ~/.lmstudio/server-logs/*/*.log | head -1)
+
+./target/debug/llm-monitor start 1 5 \
+  --mode auto \
+  --require-metrics full \
+  --label ministral-3-3b-server \
+  --model mistralai/ministral-3-3b \
+  --variant local-server \
+  --target-context 4096 \
+  --prompt-set baseline \
+  --lm-log "$LM_LOG"
+```
+
+2. Make sure LM Studio local server is running and the target model is loaded.
+3. Send a deterministic request into the current session:
+
+```bash
+./target/debug/llm-monitor bench-server \
+  --current \
+  --model mistralai/ministral-3-3b \
+  --prompt "Summarize what this repository does in one sentence." \
+  --label baseline \
+  --temperature 0
+```
+
+Defaults:
+- `--base-url http://127.0.0.1:1234/v1`
+- `--endpoint /chat/completions`
+- `--current` is implied if `--session-dir` is omitted
+- if `--model` is omitted, `bench-server` calls `/models` and uses the first returned model id
+
+Artifacts are written to `logs/sessions/<session-id>/server-benchmarks/<run-id>/`:
+- `request.json`
+- `response.json`
+- `run_info.txt`
+- `models.json` when model discovery is used
+
+`run_info.txt` records start/end timestamps, base URL, endpoint, requested/resolved model, HTTP status, and response metadata when available. This keeps the workflow raw-logs-first while preserving enough context for later analysis.
+
+Prompt-template caveat:
+- The LM Studio chat UI and the OpenAI-compatible local server may not format prompts identically for the same model.
+- In local testing with `mistralai/ministral-3-3b`, the UI produced a better 8-ball answer than the raw `/v1/chat/completions` server path under otherwise similar visible settings.
+- Treat `bench-server` as the source of truth for server behavior because it saves the exact request and response payloads used for the run.
+
+After the request:
+- add notes with `./target/debug/llm-monitor note --current ...` if needed
+- stop capture with `./target/debug/llm-monitor stop`
+- correlate with LM Studio logs using `./target/debug/llm-monitor correlate`
+
+### Manual benchmark workflow
+
+The original manual path is still supported and remains useful when you want to drive prompts yourself inside LM Studio.
 
 For a first Qwen 3.5 9B 4k pass:
 
@@ -148,6 +206,9 @@ Each session writes:
 - `logs/sessions/<timestamp>/top.log`
 - `logs/sessions/<timestamp>/session_info.txt`
 - `logs/sessions/<timestamp>/collector.out`
+- `logs/sessions/<timestamp>/server-benchmarks/<run-id>/request.json` when using `bench-server`
+- `logs/sessions/<timestamp>/server-benchmarks/<run-id>/response.json` when using `bench-server`
+- `logs/sessions/<timestamp>/server-benchmarks/<run-id>/run_info.txt` when using `bench-server`
 
 State pointers:
 - `state/monitor.pid`

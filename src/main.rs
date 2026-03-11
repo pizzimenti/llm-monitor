@@ -4,6 +4,7 @@ mod correlate;
 mod lifecycle;
 mod modes;
 mod probe;
+mod server_bench;
 mod tui;
 
 use std::env;
@@ -25,6 +26,7 @@ use lifecycle::{
 };
 use modes::{EscalationBackend, RequireMetrics, RunMode};
 use probe::{AccessState, ProbeItem, ProbeReport, run_probe};
+use server_bench::{ServerBenchOptions, run_server_bench};
 use tui::{TuiOptions, run_tui};
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -91,6 +93,22 @@ struct NoteCliOptions {
     message: String,
 }
 
+#[derive(Clone, Debug)]
+struct BenchServerCliOptions {
+    session_dir: Option<PathBuf>,
+    current: bool,
+    base_url: String,
+    endpoint: String,
+    model: String,
+    prompt: String,
+    prompt_file: Option<PathBuf>,
+    system_prompt: String,
+    label: String,
+    temperature: f64,
+    max_tokens: Option<u64>,
+    timeout_sec: u64,
+}
+
 fn usage() {
     eprintln!(
         "Usage:
@@ -107,12 +125,20 @@ fn usage() {
   llm-monitor note (--session-dir <path> | --current)
                    --kind <quality|bug|latency|memory|other>
                    --message <text>
+  llm-monitor bench-server [--session-dir <path> | --current]
+                           [--base-url <url>] [--endpoint <path>]
+                           [--model <name>]
+                           (--prompt <text> | --prompt-file <path>)
+                           [--system-prompt <text>] [--label <name>]
+                           [--temperature <value>] [--max-tokens <count>]
+                           [--timeout-sec <seconds>]
   llm-monitor tui [--session-dir <path>] [--lm-log <path>]
                   [--refresh-ms <ms>] [--top-n <rows>] [--once]
 
 Defaults:
   start mode=auto require_metrics=full escalate=sudo (unless running as root)
   probe mode=auto require_metrics=full
+  bench-server base_url=http://127.0.0.1:1234/v1 endpoint=/chat/completions temperature=0 timeout_sec=60
 
 Environment:
   PROJECT_ROOT        Project base directory (default: current dir or parent of bin dir)
@@ -135,6 +161,16 @@ fn parse_f64(name: &str, value: &str) -> AppResult<f64> {
         .map_err(|e| format!("invalid {} '{}': {}", name, value, e))?;
     if parsed <= 0.0 {
         return Err(format!("{} must be > 0, got {}", name, value).into());
+    }
+    Ok(parsed)
+}
+
+fn parse_nonnegative_f64(name: &str, value: &str) -> AppResult<f64> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|e| format!("invalid {} '{}': {}", name, value, e))?;
+    if parsed < 0.0 {
+        return Err(format!("{} must be >= 0, got {}", name, value).into());
     }
     Ok(parsed)
 }
@@ -199,11 +235,17 @@ fn parse_start_options(args: &[String], cfg: &AppConfig) -> AppResult<StartOptio
             }
             "--label" => {
                 idx += 1;
-                benchmark_label = args.get(idx).ok_or("missing value for --label")?.to_string();
+                benchmark_label = args
+                    .get(idx)
+                    .ok_or("missing value for --label")?
+                    .to_string();
             }
             "--model" => {
                 idx += 1;
-                benchmark_model = args.get(idx).ok_or("missing value for --model")?.to_string();
+                benchmark_model = args
+                    .get(idx)
+                    .ok_or("missing value for --model")?
+                    .to_string();
             }
             "--variant" => {
                 idx += 1;
@@ -477,7 +519,10 @@ fn parse_note_options(args: &[String]) -> AppResult<NoteCliOptions> {
             }
             "--message" => {
                 idx += 1;
-                message = args.get(idx).ok_or("missing value for --message")?.to_string();
+                message = args
+                    .get(idx)
+                    .ok_or("missing value for --message")?
+                    .to_string();
             }
             _ if token.starts_with("--") => {
                 return Err(format!("unknown option '{}'", token).into());
@@ -492,6 +537,127 @@ fn parse_note_options(args: &[String]) -> AppResult<NoteCliOptions> {
         current,
         kind,
         message,
+    })
+}
+
+fn parse_bench_server_options(args: &[String]) -> AppResult<BenchServerCliOptions> {
+    let mut session_dir = None;
+    let mut current = false;
+    let mut base_url = "http://127.0.0.1:1234/v1".to_string();
+    let mut endpoint = "/chat/completions".to_string();
+    let mut model = String::new();
+    let mut prompt = String::new();
+    let mut prompt_file = None;
+    let mut system_prompt = String::new();
+    let mut label = String::new();
+    let mut temperature = 0.0;
+    let mut max_tokens = None;
+    let mut timeout_sec = 60;
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let token = &args[idx];
+        match token.as_str() {
+            "--session-dir" => {
+                idx += 1;
+                session_dir = Some(PathBuf::from(
+                    args.get(idx).ok_or("missing value for --session-dir")?,
+                ));
+            }
+            "--current" => current = true,
+            "--base-url" => {
+                idx += 1;
+                base_url = args
+                    .get(idx)
+                    .ok_or("missing value for --base-url")?
+                    .to_string();
+            }
+            "--endpoint" => {
+                idx += 1;
+                endpoint = args
+                    .get(idx)
+                    .ok_or("missing value for --endpoint")?
+                    .to_string();
+            }
+            "--model" => {
+                idx += 1;
+                model = args
+                    .get(idx)
+                    .ok_or("missing value for --model")?
+                    .to_string();
+            }
+            "--prompt" => {
+                idx += 1;
+                prompt = args
+                    .get(idx)
+                    .ok_or("missing value for --prompt")?
+                    .to_string();
+            }
+            "--prompt-file" => {
+                idx += 1;
+                prompt_file = Some(PathBuf::from(
+                    args.get(idx).ok_or("missing value for --prompt-file")?,
+                ));
+            }
+            "--system-prompt" => {
+                idx += 1;
+                system_prompt = args
+                    .get(idx)
+                    .ok_or("missing value for --system-prompt")?
+                    .to_string();
+            }
+            "--label" => {
+                idx += 1;
+                label = args
+                    .get(idx)
+                    .ok_or("missing value for --label")?
+                    .to_string();
+            }
+            "--temperature" => {
+                idx += 1;
+                temperature = parse_nonnegative_f64(
+                    "temperature",
+                    args.get(idx).ok_or("missing value for --temperature")?,
+                )?;
+            }
+            "--max-tokens" => {
+                idx += 1;
+                max_tokens = Some(parse_u64(
+                    "max-tokens",
+                    args.get(idx).ok_or("missing value for --max-tokens")?,
+                )?);
+            }
+            "--timeout-sec" => {
+                idx += 1;
+                timeout_sec = parse_u64(
+                    "timeout-sec",
+                    args.get(idx).ok_or("missing value for --timeout-sec")?,
+                )?;
+                if timeout_sec == 0 {
+                    return Err("--timeout-sec must be > 0".into());
+                }
+            }
+            _ if token.starts_with("--") => {
+                return Err(format!("unknown option '{}'", token).into());
+            }
+            _ => return Err(format!("unexpected argument '{}'", token).into()),
+        }
+        idx += 1;
+    }
+
+    Ok(BenchServerCliOptions {
+        session_dir,
+        current,
+        base_url,
+        endpoint,
+        model,
+        prompt,
+        prompt_file,
+        system_prompt,
+        label,
+        temperature,
+        max_tokens,
+        timeout_sec,
     })
 }
 
@@ -1173,6 +1339,26 @@ fn note_command(cfg: &AppConfig, opts: NoteCliOptions) -> AppResult<()> {
     Ok(())
 }
 
+fn bench_server_command(cfg: &AppConfig, opts: BenchServerCliOptions) -> AppResult<()> {
+    run_server_bench(
+        cfg,
+        ServerBenchOptions {
+            session_dir: opts.session_dir,
+            current: opts.current,
+            base_url: opts.base_url,
+            endpoint: opts.endpoint,
+            model: opts.model,
+            prompt: opts.prompt,
+            prompt_file: opts.prompt_file,
+            system_prompt: opts.system_prompt,
+            label: opts.label,
+            temperature: opts.temperature,
+            max_tokens: opts.max_tokens,
+            timeout_sec: opts.timeout_sec,
+        },
+    )
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -1270,6 +1456,23 @@ fn main() {
                 }
             };
             note_command(&cfg, opts)
+        }
+        "bench-server" => {
+            let cfg = match AppConfig::load() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let opts = match parse_bench_server_options(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            bench_server_command(&cfg, opts)
         }
         _ => {
             usage();
