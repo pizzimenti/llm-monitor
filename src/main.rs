@@ -103,6 +103,7 @@ struct BenchServerCliOptions {
     prompt: String,
     prompt_file: Option<PathBuf>,
     system_prompt: String,
+    system_prompt_file: Option<PathBuf>,
     label: String,
     temperature: f64,
     max_tokens: Option<u64>,
@@ -129,7 +130,8 @@ fn usage() {
                            [--base-url <url>] [--endpoint <path>]
                            [--model <name>]
                            (--prompt <text> | --prompt-file <path>)
-                           [--system-prompt <text>] [--label <name>]
+                           [--system-prompt <text> | --system-prompt-file <path>]
+                           [--label <name>]
                            [--temperature <value>] [--max-tokens <count>]
                            [--timeout-sec <seconds>]
   llm-monitor tui [--session-dir <path>] [--lm-log <path>]
@@ -549,6 +551,7 @@ fn parse_bench_server_options(args: &[String]) -> AppResult<BenchServerCliOption
     let mut prompt = String::new();
     let mut prompt_file = None;
     let mut system_prompt = String::new();
+    let mut system_prompt_file = None;
     let mut label = String::new();
     let mut temperature = 0.0;
     let mut max_tokens = None;
@@ -606,6 +609,13 @@ fn parse_bench_server_options(args: &[String]) -> AppResult<BenchServerCliOption
                     .ok_or("missing value for --system-prompt")?
                     .to_string();
             }
+            "--system-prompt-file" => {
+                idx += 1;
+                system_prompt_file = Some(PathBuf::from(
+                    args.get(idx)
+                        .ok_or("missing value for --system-prompt-file")?,
+                ));
+            }
             "--label" => {
                 idx += 1;
                 label = args
@@ -654,6 +664,7 @@ fn parse_bench_server_options(args: &[String]) -> AppResult<BenchServerCliOption
         prompt,
         prompt_file,
         system_prompt,
+        system_prompt_file,
         label,
         temperature,
         max_tokens,
@@ -1351,6 +1362,7 @@ fn bench_server_command(cfg: &AppConfig, opts: BenchServerCliOptions) -> AppResu
             prompt: opts.prompt,
             prompt_file: opts.prompt_file,
             system_prompt: opts.system_prompt,
+            system_prompt_file: opts.system_prompt_file,
             label: opts.label,
             temperature: opts.temperature,
             max_tokens: opts.max_tokens,

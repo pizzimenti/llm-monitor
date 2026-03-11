@@ -1,0 +1,1 @@
+You have 8 balls. One is heavier than the others. Using a balance scale exactly twice, identify the heavy ball and explain the strategy briefly.

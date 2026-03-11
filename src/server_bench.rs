@@ -18,6 +18,7 @@ pub struct ServerBenchOptions {
     pub prompt: String,
     pub prompt_file: Option<PathBuf>,
     pub system_prompt: String,
+    pub system_prompt_file: Option<PathBuf>,
     pub label: String,
     pub temperature: f64,
     pub max_tokens: Option<u64>,
@@ -52,10 +53,21 @@ pub fn run_server_bench(cfg: &AppConfig, opts: ServerBenchOptions) -> AppResult<
     let bench_root = session_dir.join("server-benchmarks");
     fs::create_dir_all(&bench_root)?;
 
-    let prompt = resolve_prompt(&opts)?;
+    let prompt = resolve_prompt(
+        &opts.prompt,
+        opts.prompt_file.as_ref(),
+        "--prompt",
+        "--prompt-file",
+    )?;
     if prompt.trim().is_empty() {
         return Err("prompt must not be empty".into());
     }
+    let system_prompt = resolve_prompt(
+        &opts.system_prompt,
+        opts.system_prompt_file.as_ref(),
+        "--system-prompt",
+        "--system-prompt-file",
+    )?;
 
     let run_id = build_run_id(&opts.label);
     let run_dir = bench_root.join(&run_id);
@@ -88,10 +100,10 @@ pub fn run_server_bench(cfg: &AppConfig, opts: ServerBenchOptions) -> AppResult<
     }
 
     let mut messages = Vec::new();
-    if !opts.system_prompt.trim().is_empty() {
+    if !system_prompt.trim().is_empty() {
         messages.push(json!({
             "role": "system",
-            "content": opts.system_prompt.trim(),
+            "content": system_prompt.trim(),
         }));
     }
     messages.push(json!({
@@ -178,12 +190,25 @@ fn resolve_session_dir(cfg: &AppConfig, opts: &ServerBenchOptions) -> AppResult<
     }
 }
 
-fn resolve_prompt(opts: &ServerBenchOptions) -> AppResult<String> {
-    match (&opts.prompt_file, opts.prompt.trim().is_empty()) {
+fn resolve_prompt(
+    inline: &str,
+    file: Option<&PathBuf>,
+    inline_flag: &str,
+    file_flag: &str,
+) -> AppResult<String> {
+    match (file, inline.trim().is_empty()) {
         (Some(path), true) => Ok(fs::read_to_string(path)?),
-        (None, false) => Ok(opts.prompt.clone()),
-        (Some(_), false) => Err("choose either --prompt or --prompt-file, not both".into()),
-        (None, true) => Err("missing required option --prompt or --prompt-file".into()),
+        (None, false) => Ok(inline.to_string()),
+        (Some(_), false) => {
+            Err(format!("choose either {} or {}, not both", inline_flag, file_flag).into())
+        }
+        (None, true) => {
+            if inline_flag == "--system-prompt" {
+                Ok(String::new())
+            } else {
+                Err(format!("missing required option {} or {}", inline_flag, file_flag).into())
+            }
+        }
     }
 }
 

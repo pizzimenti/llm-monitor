@@ -98,9 +98,10 @@ LM_LOG=$(ls -t ~/.lmstudio/server-logs/*/*.log | head -1)
 ./target/debug/llm-monitor bench-server \
   --current \
   --model mistralai/ministral-3-3b \
-  --prompt "Summarize what this repository does in one sentence." \
-  --label baseline \
-  --temperature 0
+  --system-prompt-file prompts/8-ball-branch-check-system.txt \
+  --prompt-file prompts/8-ball-brief.txt \
+  --label 8-ball-brief \
+  --temperature 0.1
 ```
 
 Defaults:
@@ -121,6 +122,13 @@ Prompt-template caveat:
 - The LM Studio chat UI and the OpenAI-compatible local server may not format prompts identically for the same model.
 - In local testing with `mistralai/ministral-3-3b`, the UI produced a better 8-ball answer than the raw `/v1/chat/completions` server path under otherwise similar visible settings.
 - Treat `bench-server` as the source of truth for server behavior because it saves the exact request and response payloads used for the run.
+
+Reusable prompt presets:
+- Store benchmark prompts under `prompts/` so runs are easy to repeat and compare later.
+- The current best-known 8-ball server preset is:
+  - user prompt: `prompts/8-ball-brief.txt`
+  - system prompt: `prompts/8-ball-branch-check-system.txt`
+- `bench-server` supports both `--prompt-file` and `--system-prompt-file`.
 
 After the request:
 - add notes with `./target/debug/llm-monitor note --current ...` if needed
